@@ -13,6 +13,22 @@
 //   PLACES_LANCEMENT  20   (total au prix de lancement)
 //   PAR_JOUR          5    (audits par jour, minuit à minuit, heure de Madrid)
 //   SITE              https://talza.io
+//   PAGE_AUDIT        /        (mettre /audit/ le jour où l'accueil devient Le Radar : retours de Stripe et « complet »)
+//   RADAR_CLE         clé d'au moins 32 caractères, la même que ~/.grapper-robot/radar/radar.cle sur le Mac : signe les
+//                     liens « confirmer » et « se désinscrire » du Radar. Sans elle, ces liens sont refusés.
+//
+//   POST /inscription   → une adresse mail pour Le Radar gratuit (gardée en mémoire jusqu'au relevé du Mac)
+//   POST /radar/geste   → clic sur « confirmer » ou « me désinscrire » (lien signé)
+//   POST /radar/releve  → le Mac reprend inscriptions, gestes et abonnements (clé PROSPECTION_CLE), et acquitte les précédents
+//   GET  /radar/bienvenue?session_id=cs_…  → retour de Stripe après l'abonnement : le paiement est vérifié AVANT de donner
+//                       l'adresse du numéro complet en cours (Gauthier, 01/12 08h37 : « si la personne achete elle recoit le
+//                       radar correspondant à la periode du moment instantanement »)
+//   RADAR_PAIEMENT    plink_… : le lien de paiement de l'abonnement (seules ses sessions ouvrent l'accès)
+//   RADAR_PORTAIL     https://billing.stripe.com/p/login/… : le portail client Stripe (gérer, arrêter son abonnement)
+//   POST /radar/abonnements → le Mac demande l'état de ses abonnements (clé PROSPECTION_CLE) ; exige que STRIPE_CLE
+//                       ait aussi « Subscriptions : lecture ». Sans ce droit : réponse vide, le Mac ne change rien.
+//   RADAR_COMPLET_BEAUTE  https://audit.talza.io/radar/<code>/ : le numéro complet en cours (le Mac le met aussi à jour
+//                       à chaque relevé, avec --poser-complet ; la variable sert après un redémarrage)
 import http from "node:http";
 import crypto from "node:crypto";
 
@@ -24,6 +40,7 @@ const PLACES_LANCEMENT = +(E.PLACES_LANCEMENT || 20);
 const FIN_LANCEMENT = Date.parse(E.FIN_LANCEMENT || "2026-11-29T23:59:59+01:00");
 const DEBUT_LANCEMENT = Date.parse(E.DEBUT_LANCEMENT || "2026-11-23T00:00:00+01:00");
 const ZONE = "Europe/Madrid";
+const PAGE_AUDIT = /^\/[a-z0-9/-]{0,40}$/.test(E.PAGE_AUDIT || "") ? E.PAGE_AUDIT : "/";
 
 if (!CLE || !E.PRIX_LANCEMENT) { console.error("STRIPE_CLE et PRIX_LANCEMENT sont obligatoires"); process.exit(1); }
 
@@ -55,7 +72,8 @@ async function payes(depuis, filtre = () => true) {
     const q = new URLSearchParams({ status: "complete", limit: "100", "created[gte]": String(depuis) });
     if (apres) q.set("starting_after", apres);
     const j = await stripe("checkout/sessions?" + q);
-    for (const s of j.data) if (s.payment_status === "paid" && filtre(s) && !/@(grapperagency\.com|talza\.io)$/i.test(s.customer_details?.email || "")) n++;   // un achat test de la maison ne prend pas de place
+    // seuls les audits (paiement unique) comptent : un abonnement au Radar ne prend pas une place d'audit du jour
+    for (const s of j.data) if (s.payment_status === "paid" && s.mode !== "subscription" && filtre(s) && !/@(grapperagency\.com|talza\.io)$/i.test(s.customer_details?.email || "")) n++;   // un achat test de la maison ne prend pas de place
     if (!j.has_more || !j.data.length) break;
     apres = j.data[j.data.length - 1].id;
   }
@@ -124,6 +142,123 @@ async function recevoirAvis(req, res) {
   avisEnAttente.push(a);
   res.writeHead(204, entete); return res.end();
 }
+
+/* ─── Le Radar gratuit (Gauthier, 30/11 21h36 : « fais tout ce qu'il faut pour que tout marche ») ───────────────────────
+   Ce service ne garde RIEN durablement : il met en attente, en mémoire, ce que le site lui envoie, et le Mac vient le
+   chercher chaque minute (audits/radar/inscriptions.mjs), puis ACQUITTE ce qu'il a bien écrit chez lui. Un élément non
+   acquitté est resservi au relevé suivant : une réponse perdue en route ne perd personne. Seul un redémarrage du
+   service entre un clic et le relevé (une minute) peut perdre un élément : dette connue, notée dans LISEZMOI.
+   - L'adresse mail est une donnée ; le POUVOIR est le lien signé (confirmer, se désinscrire) : HMAC de l'identifiant
+     tiré au hasard par le Mac, comparé à temps constant. L'adresse n'est jamais dans une URL.
+   - Un refus ne renseigne pas : même réponse que l'adresse soit nouvelle, déjà inscrite ou désinscrite (ce service
+     ne le sait d'ailleurs pas). Champ piège rempli : on répond comme si de rien n'était.
+   - Aucune adresse IP n'est lue ni gardée ; le frein est global (30 inscriptions par minute, 500 en attente). */
+const RADAR_CLE = E.RADAR_CLE || "";
+const RADAR_THEMES = new Set(["beaute"]);
+const MAIL = /^[^\s@<>"',;:\\()\[\]]{1,64}@[a-z0-9](?:[a-z0-9.-]{0,180}[a-z0-9])?\.[a-z]{2,24}$/i;
+let radarAttente = [];                 // { id, type: "inscription" | "geste", … }
+let radarMinute = { t: 0, n: 0 };
+async function corpsJson(req, max) {
+  let corps = "";
+  for await (const morceau of req) { corps += morceau; if (corps.length > max) return null; }
+  try { const d = JSON.parse(corps); return d && typeof d === "object" && !Array.isArray(d) ? d : null; } catch { return null; }
+}
+const fin = (res, code, entete) => { res.writeHead(code, entete); res.end(); };
+async function radarInscription(req, res) {
+  const entete = { "Access-Control-Allow-Origin": SITE, "Cache-Control": "no-store" };
+  if (req.headers.origin !== SITE) return fin(res, 403, entete);
+  const d = await corpsJson(req, 2000);
+  if (!d) return fin(res, 400, entete);
+  if (d.site) return fin(res, 204, entete);
+  const email = txt(d.email, 254).toLowerCase(), theme = String(d.theme || "");
+  if (!MAIL.test(email) || email.includes("..") || !RADAR_THEMES.has(theme)) return fin(res, 400, entete);
+  const m = Math.floor(Date.now() / 60000);
+  if (radarMinute.t !== m) radarMinute = { t: m, n: 0 };
+  if (++radarMinute.n > 30 || radarAttente.length >= 500) return fin(res, 503, entete);
+  if (!radarAttente.some((x) => x.type === "inscription" && x.email === email && x.theme === theme))
+    radarAttente.push({ id: crypto.randomUUID(), type: "inscription", email, theme, recu: new Date().toISOString() });
+  return fin(res, 204, entete);
+}
+function signatureOk(i, s) {
+  if (RADAR_CLE.length < 32) return false;
+  const attendu = Buffer.from(crypto.createHmac("sha256", RADAR_CLE).update("radar:" + i).digest("base64url"));
+  const recu = Buffer.from(String(s));
+  return recu.length === attendu.length && crypto.timingSafeEqual(recu, attendu);
+}
+async function radarGeste(req, res) {
+  const entete = { "Access-Control-Allow-Origin": SITE, "Cache-Control": "no-store" };
+  if (req.headers.origin !== SITE) return fin(res, 403, entete);
+  const d = await corpsJson(req, 500);
+  const i = String(d?.i || ""), geste = String(d?.geste || "");
+  // lien incomplet, mauvaise signature, geste inconnu : la même réponse pour les trois
+  if (!d || !/^[a-f0-9]{32}$/.test(i) || !["confirmer", "desinscrire"].includes(geste) || !signatureOk(i, d.s)) return fin(res, 400, entete);
+  if (radarAttente.length >= 2000) return fin(res, 503, entete);
+  if (!radarAttente.some((x) => x.type === "geste" && x.i === i && x.geste === geste))
+    radarAttente.push({ id: crypto.randomUUID(), type: "geste", geste, i, recu: new Date().toISOString() });
+  return fin(res, 204, entete);
+}
+async function radarReleve(req, res) {
+  if (!cleProspectionOk(req)) return fin(res, 401, {});
+  const d = await corpsJson(req, 200_000);
+  const acquittes = new Set(Array.isArray(d?.acquitte) ? d.acquitte.map(String) : []);
+  radarAttente = radarAttente.filter((x) => !acquittes.has(x.id));
+  // le Mac dit quel numéro complet est en cours, par thème (seules les adresses audit.talza.io sont acceptées)
+  for (const [t, u] of Object.entries(d?.en_cours || {})) if (RADAR_THEMES.has(t) && ADRESSE_COMPLET.test(String(u))) radarEnCours[t] = String(u);
+  res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  res.end(JSON.stringify({ elements: radarAttente }));
+}
+/* ─── Le Radar complet : l'accès juste après le paiement ────────────────────────────────────────────────────────────────
+   Stripe renvoie l'abonnée ici avec l'identifiant de sa session de paiement. On vérifie CHEZ STRIPE, avant de montrer
+   quoi que ce soit : session terminée, payée, ouverte par le lien de l'abonnement Radar. Alors seulement on donne
+   l'adresse du numéro complet en cours, et on met l'abonnement en attente pour le Mac, qui envoie le même lien par mail
+   puis chaque nouveau numéro.
+   - Le pouvoir, c'est l'identifiant de session : il n'existe que dans le navigateur de celle qui a payé. La page ne
+     l'envoie nulle part (no-referrer), ne s'indexe pas, ne se garde pas en cache.
+   - Un refus ne renseigne pas : session inconnue, pas payée, autre produit → la même page, sans dire laquelle des trois.
+   - Payée il y a un instant mais pas encore « paid » chez Stripe (rare) : même page, qui propose de recharger. */
+const RADAR_PAIEMENT = /^plink_[A-Za-z0-9]{10,}$/.test(E.RADAR_PAIEMENT || "") ? E.RADAR_PAIEMENT : "";
+const ADRESSE_COMPLET = /^https:\/\/audit\.talza\.io\/radar\/[a-z0-9]{16}\/$/;
+const RADAR_PORTAIL = /^https:\/\/billing\.stripe\.com\/p\/login\/[A-Za-z0-9_-]{8,80}$/.test(E.RADAR_PORTAIL || "") ? E.RADAR_PORTAIL : "";
+/* Le Mac envoie les identifiants d'abonnement qu'il connaît ; on rend leur état chez Stripe (active, canceled…). Un
+   abonnement arrêté depuis le portail ne reçoit plus de numéro. Rien d'autre que l'état ne repart. */
+async function radarAbonnements(req, res) {
+  if (!cleProspectionOk(req)) return fin(res, 401, {});
+  const d = await corpsJson(req, 50_000);
+  const ids = (Array.isArray(d?.ids) ? d.ids : []).map(String).filter((x) => /^sub_[A-Za-z0-9]{8,80}$/.test(x)).slice(0, 300);
+  const etats = {};
+  for (const id of ids) {
+    try { const a = await stripe("subscriptions/" + id); etats[id] = String(a.status || ""); }
+    catch (e) { if (/^Stripe 40[13]/.test(e.message)) break; }      // pas le droit de lecture : on ne dit rien
+  }
+  res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  res.end(JSON.stringify({ etats }));
+}
+const radarEnCours = { beaute: ADRESSE_COMPLET.test(E.RADAR_COMPLET_BEAUTE || "") ? E.RADAR_COMPLET_BEAUTE : "" };
+function pageRadar(res, code, titre, corps) {
+  res.writeHead(code, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex",
+    "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff" });
+  res.end(`<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><title>${h(titre)}</title>
+<style>body{margin:0;font:17px/1.55 system-ui,-apple-system,Segoe UI,sans-serif;background:#fbfaff;color:#141a3c}main{max-width:460px;margin:0 auto;padding:56px 20px}h1{font-size:1.7rem;line-height:1.2;margin:0 0 14px}p{margin:0 0 16px}.b{display:inline-block;background:#141a3c;color:#fff;text-decoration:none;font-weight:700;padding:14px 24px;border-radius:999px}.p{color:#666a88;font-size:.9rem}</style></head><body><main>${corps}</main></body></html>`);
+}
+async function radarBienvenue(req, res) {
+  const id = new URL(req.url, "http://x").searchParams.get("session_id") || "";
+  const refus = () => pageRadar(res, 404, "Le Radar", `<h1>Ce lien ne donne accès à rien.</h1><p>Si tu viens de t'abonner, attends une minute puis recharge cette page. Le lien de ton numéro t'arrive aussi par mail.</p><p class="p">Un souci ? Réponds simplement au reçu Stripe.</p>`);
+  if (!RADAR_PAIEMENT || !/^cs_(live|test)_[A-Za-z0-9]{10,200}$/.test(id)) return refus();
+  let c;
+  try { c = await stripe("checkout/sessions/" + id); }
+  catch (e) { if (/^Stripe 4\d\d/.test(e.message)) return refus(); throw e; }   // session inconnue = même refus ; Stripe en panne = « un instant »
+  const email = String(c.customer_details?.email || "").toLowerCase();
+  if (c.status !== "complete" || c.payment_status !== "paid" || c.payment_link !== RADAR_PAIEMENT || c.mode !== "subscription" || !MAIL.test(email)) return refus();
+  const theme = "beaute";
+  if (!radarAttente.some((x) => x.type === "abonnement" && x.session === c.id) && radarAttente.length < 2000)
+    radarAttente.push({ id: crypto.randomUUID(), type: "abonnement", session: c.id, email, theme, abonnement: String(c.subscription || ""), recu: new Date().toISOString() });
+  const url = radarEnCours[theme];
+  return pageRadar(res, 200, "Bienvenue dans le Radar", `<h1>C'est bon, bienvenue dans le Radar Beauté complet.</h1>`
+    + (url ? `<p>Ton numéro est prêt : la quinzaine en cours, en entier, avec les vidéos dans la page.</p><p><a class="b" href="${h(url)}" rel="noreferrer">Lire mon Radar</a></p><p class="p">Le même lien t'arrive par mail dans quelques minutes, à ${h(email)}. Les prochains numéros sortent le 3 et le 17 de chaque mois.</p>`
+           : `<p>Ton numéro t'arrive par mail dans quelques minutes, à ${h(email)}. Les prochains sortent le 3 et le 17 de chaque mois.</p>`)
+    + (RADAR_PORTAIL ? `<p class="p">Gérer ou arrêter ton abonnement, quand tu veux : <a href="${h(RADAR_PORTAIL)}" rel="noreferrer">ton espace abonnement</a>.</p>`
+                     : `<p class="p">Pour arrêter ton abonnement, réponds simplement à un de nos mails.</p>`));
+}
 const estMoi = (req) => new URL(req.url, "http://x").searchParams.has("moi");   // visites de Gauthier : jamais comptées (23/11 21h34)
 const refDe = (req) => { const v = String(new URL(req.url, "http://x").searchParams.get("ref") || "").toLowerCase(); return REF.test(v) ? v : ""; };
 function nettoyerRef(o) { const out = {}; for (const [j, m] of Object.entries(o || {})) { if (!/^\d{4}-\d{2}-\d{2}$/.test(j) || typeof m !== "object" || !m) continue; for (const [k, v] of Object.entries(m)) if (REF.test(k) && Number.isFinite(+v) && +v >= 0) (out[j] ??= {})[k] = Math.floor(+v); } return out; }
@@ -187,7 +322,8 @@ const DEBUT_REEL = Date.parse(E.DEBUT_REEL || "2026-11-23T20:50:00+01:00") / 100
 const estTest = (x) => INTERNES.test(x.customer_details?.email || x.customer_email || "") || x.created < DEBUT_REEL || x.metadata?.interne === "1";
 async function tableau(res) {
   const toutes = await sessionsDepuis(Math.floor(DEBUT_LANCEMENT / 1000));
-  const ses = toutes.filter((x) => !estTest(x));
+  const radar = toutes.filter((x) => !estTest(x) && x.mode === "subscription" && x.status === "complete" && x.payment_status === "paid").length;
+  const ses = toutes.filter((x) => !estTest(x) && x.mode !== "subscription");   // le tableau des audits ne mélange pas le Radar
   const nbTests = toutes.length - ses.length;
   const parJour = {};
   for (const x of ses) {
@@ -216,7 +352,7 @@ async function tableau(res) {
 main{max-width:860px;margin:0 auto;padding:20px 16px}h1{font-size:1.3rem;margin:0 0 4px}p.s{margin:0 0 18px;opacity:.7;font-size:.9rem}.cartes{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:20px}.carte{background:#fff;border-radius:10px;padding:12px 14px}.carte b{display:block;font-size:1.6rem}.carte span{font-size:.85rem;opacity:.75}
 h2{font-size:1rem;margin:22px 0 8px}.defile{overflow-x:auto}table{width:100%;border-collapse:collapse;background:#fff;border-radius:10px;overflow:hidden;font-size:.92rem}th,td{padding:8px 10px;border-bottom:1px solid #e6e1f3;text-align:left;white-space:nowrap}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}</style></head><body><main>
 <h1>talza · tableau de bord</h1><p class="s">Données Stripe, lues à l'instant${nbTests ? ` (${nbTests} essai${nbTests > 1 ? "s" : ""} de la maison exclu${nbTests > 1 ? "s" : ""} : adresses grapperagency.com ou talza.io, et essais d'avant la mise en vente)` : ""}. Un « clic » = une page de paiement ouverte depuis « Commander mon rapport ». Les visites du site sont dans Cloudflare Web Analytics.</p>
-<div class="cartes"><div class="carte"><b>${totVis}</b><span>visites de la page d'accueil</span></div><div class="carte"><b>${totEx}</b><span>vues de l'exemple (lien des mails)</span></div><div class="carte"><b>${totVis ? Math.round(tot.clics * 100 / totVis) : 0} %</b><span>des visites cliquent sur Commander</span></div><div class="carte"><b>${tot.clics}</b><span>clics sur Commander</span></div><div class="carte"><b>${tot.ventes}</b><span>ventes</span></div><div class="carte"><b>${tot.clics ? Math.round(tot.ventes * 100 / tot.clics) : 0} %</b><span>des clics finissent en vente</span></div><div class="carte"><b>${eur(tot.ca)}</b><span>encaissé TTC</span></div><div class="carte"><b>${e.restants}</b><span>rapports encore disponibles aujourd'hui</span></div><div class="carte"><b>${e.lancement ? e.places_lancement : "—"}</b><span>places au prix de lancement</span></div></div>
+<div class="cartes"><div class="carte"><b>${totVis}</b><span>visites de la page d'accueil</span></div><div class="carte"><b>${totEx}</b><span>vues de l'exemple (lien des mails)</span></div><div class="carte"><b>${totVis ? Math.round(tot.clics * 100 / totVis) : 0} %</b><span>des visites cliquent sur Commander</span></div><div class="carte"><b>${tot.clics}</b><span>clics sur Commander</span></div><div class="carte"><b>${tot.ventes}</b><span>ventes</span></div><div class="carte"><b>${tot.clics ? Math.round(tot.ventes * 100 / tot.clics) : 0} %</b><span>des clics finissent en vente</span></div><div class="carte"><b>${eur(tot.ca)}</b><span>encaissé TTC</span></div><div class="carte"><b>${e.restants}</b><span>rapports encore disponibles aujourd'hui</span></div><div class="carte"><b>${e.lancement ? e.places_lancement : "—"}</b><span>places au prix de lancement</span></div><div class="carte"><b>${radar}</b><span>abonnements au Radar complet (à part des audits)</span></div></div>
 <h2>Par jour</h2><div class="defile"><table><thead><tr><th>Jour</th><th class="n">Visites</th><th class="n">Vues exemple</th><th class="n">Clics</th><th class="n">Ventes</th><th class="n">Taux</th><th class="n">Abandons</th><th class="n">Encaissé</th></tr></thead><tbody>${lignes}</tbody></table></div>
 ${sectionSources(ses)}
 ${sectionProspection()}
@@ -242,7 +378,7 @@ async function etat() {
 async function commander(res, ref = "", moi = false) {
   cache.t = 0;                                   // recompter au moment de la commande, pas sur le cache
   const e = await etat();
-  if (e.restants <= 0) return rediriger(res, SITE + "/#complet");
+  if (e.restants <= 0) return rediriger(res, SITE + PAGE_AUDIT + "#complet");
   const prix = e.lancement ? E.PRIX_LANCEMENT : E.PRIX_NORMAL;
   const s = await stripe("checkout/sessions", {
     mode: "payment",
@@ -267,7 +403,7 @@ async function commander(res, ref = "", moi = false) {
     ...(ref ? { "metadata[ref]": ref } : {}),
     ...(moi ? { "metadata[interne]": "1" } : {}),
     success_url: SITE + "/merci/?commande={CHECKOUT_SESSION_ID}",
-    cancel_url: SITE + "/",
+    cancel_url: SITE + PAGE_AUDIT,
   });
   return rediriger(res, s.url);
 }
@@ -304,6 +440,11 @@ http.createServer(async (req, res) => {
     if (chemin === "/sante") { res.writeHead(200); return res.end("ok"); }
     if (chemin === "/prospection" && req.method === "POST") return await recevoirProspection(req, res);
     if (chemin === "/avis" && req.method === "POST") return await recevoirAvis(req, res);
+    if (chemin === "/inscription" && req.method === "POST") return await radarInscription(req, res);
+    if (chemin === "/radar/geste" && req.method === "POST") return await radarGeste(req, res);
+    if (chemin === "/radar/releve" && req.method === "POST") return await radarReleve(req, res);
+    if (chemin === "/radar/bienvenue") return await radarBienvenue(req, res);
+    if (chemin === "/radar/abonnements" && req.method === "POST") return await radarAbonnements(req, res);
     if (chemin === "/tableau") {
       if (!E.TABLEAU_MDP) { res.writeHead(404); return res.end(); }
       if (!autorise(req)) { res.writeHead(401, { "WWW-Authenticate": 'Basic realm="talza", charset="UTF-8"', "Cache-Control": "no-store" }); return res.end("Mot de passe requis."); }
@@ -313,7 +454,8 @@ http.createServer(async (req, res) => {
   } catch (err) {
     // Un refus ne renseigne pas : rien de Stripe ne part vers le navigateur ; le détail reste dans le journal Render.
     console.error(new Date().toISOString(), chemin, err.message);
-    if (chemin === "/commander") return rediriger(res, SITE + "/#indisponible");
+    if (chemin === "/commander") return rediriger(res, SITE + PAGE_AUDIT + "#indisponible");
+    if (chemin === "/radar/bienvenue") return pageRadar(res, 503, "Le Radar", "<h1>Un instant.</h1><p>Nous n'arrivons pas à vérifier ton paiement pour le moment. Recharge cette page dans une minute : ton numéro t'arrive aussi par mail.</p>");
     res.writeHead(503, { "Access-Control-Allow-Origin": SITE }); res.end();
   }
 }).listen(+(E.PORT || 3000), () => console.log("talza-commande prêt"));
