@@ -124,6 +124,12 @@ let vuesExemple = {};
    /commander?ref=meta (metadata Stripe). Seulement [a-z0-9_-]{1,20} : rien d'autre n'est gardé. */
 const REF = /^[a-z0-9_-]{1,20}$/;
 let visitesRef = {};   // { jour: { ref: n } }
+/* Le Radar dans le tableau (Gauthier, 01/12 10h38 : « on peut mettre à jour le tableau talza aussi ? ») : vues de
+   l'accueil Radar et de la page Radar complet (/vue?p=accueil|complet, Origin talza.io, sans cookie ni IP), rendues au
+   Mac à chaque relevé (il les garde) ; inscrites, désinscrites, abonnées : chiffres poussés par le Mac (aucune adresse). */
+let vuesRadar = {};    // { jour: { accueil: n, complet: n } }
+let radarStats = null; // dernier envoi du Mac
+const PAGES_RADAR = new Set(["accueil", "complet"]);
 /* Avis des créatrices (Gauthier, 24/11 12h21) : talza.io/avis/ poste ici. Gardés en mémoire jusqu'à ce que le Mac les
    reprenne (toutes les 2 min, avec les chiffres) ; jamais affichés ni renvoyés au navigateur. Plafond de 200 en
    attente : au-delà, refus (ce n'est plus une créatrice, c'est un robot). */
@@ -207,8 +213,19 @@ async function radarReleve(req, res) {
   radarAttente = radarAttente.filter((x) => !acquittes.has(x.id));
   // le Mac dit quel numéro complet est en cours, par thème (seules les adresses audit.talza.io sont acceptées)
   for (const [t, u] of Object.entries(d?.en_cours || {})) if (RADAR_THEMES.has(t) && ADRESSE_COMPLET.test(String(u))) radarEnCours[t] = String(u);
+  const st = d?.stats;
+  if (st && typeof st === "object") {
+    const n = (v) => Number.isFinite(+v) && +v >= 0 ? Math.floor(+v) : 0;
+    const parJ = (o, cles) => Object.fromEntries(Object.entries(o || {}).filter(([j]) => /^\d{4}-\d{2}-\d{2}$/.test(j)).slice(-400)
+      .map(([j, v]) => [j, Object.fromEntries(cles.map((k) => [k, n(v?.[k])]))]));
+    radarStats = { recu: new Date().toISOString(), inscrites: n(st.inscrites), desinscrites: n(st.desinscrites), abonnees: n(st.abonnees),
+      par_jour: parJ(st.par_jour, ["inscriptions", "desinscriptions", "accueil", "complet"]) };
+  }
+  const vuesARendre = vuesRadar; vuesRadar = {};
+  // les vues rendues sont déjà ajoutées ici, sinon le tableau baisse jusqu'au prochain envoi du Mac
+  if (radarStats) for (const [j, v] of Object.entries(vuesARendre)) { const x = (radarStats.par_jour[j] ??= { inscriptions: 0, desinscriptions: 0, accueil: 0, complet: 0 }); x.accueil += v.accueil || 0; x.complet += v.complet || 0; }
   res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-  res.end(JSON.stringify({ elements: radarAttente }));
+  res.end(JSON.stringify({ elements: radarAttente, vues: vuesARendre }));
 }
 /* ─── Le Radar complet : l'accès juste après le paiement ────────────────────────────────────────────────────────────────
    Stripe renvoie l'abonnée ici avec l'identifiant de sa session de paiement. On vérifie CHEZ STRIPE, avant de montrer
@@ -324,6 +341,29 @@ function sectionSources(ses) {
   const l = Object.entries(src).sort((a, b) => b[1].visites - a[1].visites).map(([k, d]) => `<tr><td>${h(k)}</td><td class="n">${d.visites}</td><td class="n">${d.clics}</td><td class="n">${d.ventes}</td><td class="n">${d.ca.toFixed(2).replace(".", ",")} €</td></tr>`).join("");
   return `<h2>Par source (liens ?ref=…)</h2><div class="defile"><table><thead><tr><th>Source</th><th class="n">Visites</th><th class="n">Clics</th><th class="n">Ventes</th><th class="n">Encaissé</th></tr></thead><tbody>${l || '<tr><td colspan="5">Aucune visite avec ?ref= pour l\'instant (pub Meta : talza.io/?ref=meta).</td></tr>'}</tbody></table></div>`;
 }
+async function sectionRadar(toutes) {
+  const estRadar = (x) => x.metadata?.offre === "radar" || (RADAR_PAIEMENT && x.payment_link === RADAR_PAIEMENT);
+  const rs = toutes.filter((x) => !estTest(x) && estRadar(x));
+  const payees = rs.filter((x) => x.status === "complete" && x.payment_status === "paid");
+  let actifs = "—";
+  if (RADAR_PRIX) { try { const a = await stripe("subscriptions?status=active&limit=100&price=" + RADAR_PRIX); actifs = String(a.data.filter((x) => !INTERNES.test(x.metadata?.email || "")).length) + (a.has_more ? "+" : ""); } catch { /* pas le droit de lire : on n'affiche rien */ } }
+  const st = radarStats || { inscrites: 0, desinscrites: 0, abonnees: 0, par_jour: {} };
+  const pj = JSON.parse(JSON.stringify(st.par_jour || {}));
+  for (const [j, v] of Object.entries(vuesRadar)) { const x = (pj[j] ??= { inscriptions: 0, desinscriptions: 0, accueil: 0, complet: 0 }); x.accueil += v.accueil || 0; x.complet += v.complet || 0; }
+  const clicsJ = {}, abosJ = {};
+  for (const x of rs) { const j = jourMadrid(x.created); clicsJ[j] = (clicsJ[j] || 0) + 1; if (x.status === "complete" && x.payment_status === "paid") abosJ[j] = (abosJ[j] || 0) + 1; }
+  const jours = [...new Set([...Object.keys(pj), ...Object.keys(clicsJ)])].filter((j) => j >= "2026-12-01").sort().reverse();
+  const tot = (k) => Object.values(pj).reduce((a, v) => a + (v[k] || 0), 0);
+  const ca = payees.reduce((a, x) => a + (x.amount_total || 0) / 100, 0);
+  const pc = (a, b) => b ? Math.round(a * 100 / b) + " %" : "—";
+  const carte = (v, t) => `<div class="carte"><b>${v}</b><span>${t}</span></div>`;
+  const lignes = jours.map((j) => { const v = pj[j] || {}; return `<tr><td>${h(j)}</td><td class="n">${v.accueil || 0}</td><td class="n">${v.inscriptions || 0}</td><td class="n">${v.complet || 0}</td><td class="n">${clicsJ[j] || 0}</td><td class="n">${abosJ[j] || 0}</td><td class="n">${v.desinscriptions || 0}</td></tr>`; }).join("");
+  return `<h2>Le Radar</h2><p class="s">Inscrites et abonnées : chiffres du Mac mini${radarStats ? " (mis à jour " + h(new Date(radarStats.recu).toLocaleString("fr-FR", { timeZone: ZONE, timeStyle: "short", dateStyle: "short" })) + ")" : " (pas encore reçus)"}. Paiements : Stripe, lus à l'instant.</p>
+<div class="cartes">${carte(tot("accueil"), "visites de l'accueil Radar")}${carte(st.inscrites, "inscrites au gratuit")}${carte(pc(tot("inscriptions"), tot("accueil")), "des visites s'inscrivent")}${carte(st.desinscrites, "désinscrites")}
+${carte(tot("complet"), "visites de la page Radar complet")}${carte(rs.length, "clics sur Débloquer (paiement ouvert)")}${carte(payees.length, "abonnements payés")}${carte(pc(payees.length, tot("complet")), "des visites de la page s'abonnent")}
+${carte(actifs, "abonnements actifs chez Stripe")}${carte(ca.toFixed(2).replace(".", ",") + " €", "encaissé Radar TTC")}</div>
+<div class="defile"><table><thead><tr><th>Jour</th><th class="n">Visites accueil</th><th class="n">Inscriptions</th><th class="n">Visites complet</th><th class="n">Clics</th><th class="n">Abonnements</th><th class="n">Désinscriptions</th></tr></thead><tbody>${lignes || '<tr><td colspan="7">Rien encore depuis l\'ouverture (1er décembre).</td></tr>'}</tbody></table></div>`;
+}
 function sectionProspection() {
   const p = prospection;
   if (!p) return '<h2>Prospection</h2><p class="s">Pas encore de chiffres : l\'outil du Mac mini les envoie toutes les 10 minutes.</p>';
@@ -375,7 +415,8 @@ async function tableau(res) {
 main{max-width:860px;margin:0 auto;padding:20px 16px}h1{font-size:1.3rem;margin:0 0 4px}p.s{margin:0 0 18px;opacity:.7;font-size:.9rem}.cartes{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:20px}.carte{background:#fff;border-radius:10px;padding:12px 14px}.carte b{display:block;font-size:1.6rem}.carte span{font-size:.85rem;opacity:.75}
 h2{font-size:1rem;margin:22px 0 8px}.defile{overflow-x:auto}table{width:100%;border-collapse:collapse;background:#fff;border-radius:10px;overflow:hidden;font-size:.92rem}th,td{padding:8px 10px;border-bottom:1px solid #e6e1f3;text-align:left;white-space:nowrap}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}</style></head><body><main>
 <h1>talza · tableau de bord</h1><p class="s">Données Stripe, lues à l'instant${nbTests ? ` (${nbTests} essai${nbTests > 1 ? "s" : ""} de la maison exclu${nbTests > 1 ? "s" : ""} : adresses grapperagency.com ou talza.io, et essais d'avant la mise en vente)` : ""}. Un « clic » = une page de paiement ouverte depuis « Commander mon rapport ». Les visites du site sont dans Cloudflare Web Analytics.</p>
-<div class="cartes"><div class="carte"><b>${totVis}</b><span>visites de la page d'accueil</span></div><div class="carte"><b>${totEx}</b><span>vues de l'exemple (lien des mails)</span></div><div class="carte"><b>${totVis ? Math.round(tot.clics * 100 / totVis) : 0} %</b><span>des visites cliquent sur Commander</span></div><div class="carte"><b>${tot.clics}</b><span>clics sur Commander</span></div><div class="carte"><b>${tot.ventes}</b><span>ventes</span></div><div class="carte"><b>${tot.clics ? Math.round(tot.ventes * 100 / tot.clics) : 0} %</b><span>des clics finissent en vente</span></div><div class="carte"><b>${eur(tot.ca)}</b><span>encaissé TTC</span></div><div class="carte"><b>${e.restants}</b><span>rapports encore disponibles aujourd'hui</span></div><div class="carte"><b>${e.lancement ? e.places_lancement : "—"}</b><span>places au prix de lancement</span></div><div class="carte"><b>${radar}</b><span>abonnements au Radar complet (à part des audits)</span></div></div>
+${await sectionRadar(toutes)}
+<h2>Audit UGC</h2><div class="cartes"><div class="carte"><b>${totVis}</b><span>visites de la page Audit (accueil jusqu'au 1er décembre)</span></div><div class="carte"><b>${totEx}</b><span>vues de l'exemple (lien des mails)</span></div><div class="carte"><b>${totVis ? Math.round(tot.clics * 100 / totVis) : 0} %</b><span>des visites cliquent sur Commander</span></div><div class="carte"><b>${tot.clics}</b><span>clics sur Commander</span></div><div class="carte"><b>${tot.ventes}</b><span>ventes</span></div><div class="carte"><b>${tot.clics ? Math.round(tot.ventes * 100 / tot.clics) : 0} %</b><span>des clics finissent en vente</span></div><div class="carte"><b>${eur(tot.ca)}</b><span>encaissé TTC</span></div><div class="carte"><b>${e.restants}</b><span>rapports encore disponibles aujourd'hui</span></div><div class="carte"><b>${e.lancement ? e.places_lancement : "—"}</b><span>places au prix de lancement</span></div></div>
 <h2>Par jour</h2><div class="defile"><table><thead><tr><th>Jour</th><th class="n">Visites</th><th class="n">Vues exemple</th><th class="n">Clics</th><th class="n">Ventes</th><th class="n">Taux</th><th class="n">Abandons</th><th class="n">Encaissé</th></tr></thead><tbody>${lignes}</tbody></table></div>
 ${sectionSources(ses)}
 ${sectionProspection()}
@@ -443,7 +484,10 @@ http.createServer(async (req, res) => {
       return res.end(JSON.stringify(e));
     }
     if (chemin === "/vue") {
-      if (req.headers.origin === SITE) { const j = jourMadrid(Date.now() / 1000); vuesExemple[j] = (vuesExemple[j] || 0) + 1; }
+      const pv = String(new URL(req.url, "http://x").searchParams.get("p") || "");
+      if (req.headers.origin === SITE && !estMoi(req)) { const j = jourMadrid(Date.now() / 1000);
+        if (PAGES_RADAR.has(pv)) { (vuesRadar[j] ??= {})[pv] = (vuesRadar[j][pv] || 0) + 1; }
+        else vuesExemple[j] = (vuesExemple[j] || 0) + 1; }
       res.writeHead(204, { "Access-Control-Allow-Origin": SITE, "Cache-Control": "no-store" });
       return res.end();
     }
