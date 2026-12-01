@@ -347,7 +347,7 @@ async function sectionRadar(toutes) {
   const rs = toutes.filter((x) => !estTest(x) && estRadar(x));
   const payees = rs.filter((x) => x.status === "complete" && x.payment_status === "paid");
   let actifs = "—";
-  if (RADAR_PRIX) { try { const a = await stripe("subscriptions?status=active&limit=100&price=" + RADAR_PRIX); actifs = String(a.data.filter((x) => !INTERNES.test(x.metadata?.email || "")).length) + (a.has_more ? "+" : ""); } catch { /* pas le droit de lire : on n'affiche rien */ } }
+  if (RADAR_PRIX) { try { const a = await stripe("subscriptions?status=active&limit=100&expand[]=data.customer&price=" + RADAR_PRIX); actifs = String(a.data.filter((x) => !INTERNES.test(x.customer?.email || "")).length) + (a.has_more ? "+" : ""); } catch { /* pas le droit de lire : on n'affiche rien */ } }
   const st = radarStats || { inscrites: 0, desinscrites: 0, abonnees: 0, par_jour: {} };
   const pj = JSON.parse(JSON.stringify(st.par_jour || {}));
   for (const [j, v] of Object.entries(vuesRadar)) { const x = (pj[j] ??= { inscriptions: 0, desinscriptions: 0, accueil: 0, complet: 0 }); x.accueil += v.accueil || 0; x.complet += v.complet || 0; }
