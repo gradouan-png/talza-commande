@@ -185,7 +185,7 @@ async function radarInscription(req, res) {
   if (radarMinute.t !== m) radarMinute = { t: m, n: 0 };
   if (++radarMinute.n > 30 || radarAttente.length >= 500) return fin(res, 503, entete);
   if (!radarAttente.some((x) => x.type === "inscription" && x.email === email && x.theme === theme))
-    radarAttente.push({ id: crypto.randomUUID(), type: "inscription", email, theme, recu: new Date().toISOString() });
+    radarAttente.push({ id: crypto.randomUUID(), type: "inscription", email, theme, recu: new Date().toISOString(), ...(REF.test(String(d.ref || "")) ? { ref: String(d.ref) } : {}) });
   return fin(res, 204, entete);
 }
 function signatureOk(i, s) {
@@ -224,6 +224,7 @@ async function radarReleve(req, res) {
   const vuesARendre = vuesRadar; vuesRadar = {};
   // les vues rendues sont déjà ajoutées ici, sinon le tableau baisse jusqu'au prochain envoi du Mac
   if (radarStats) for (const [j, v] of Object.entries(vuesARendre)) { const x = (radarStats.par_jour[j] ??= { inscriptions: 0, desinscriptions: 0, accueil: 0, complet: 0 }); x.accueil += v.accueil || 0; x.complet += v.complet || 0; }
+  if (radarStats && st?.par_source && typeof st.par_source === "object") radarStats.par_source = Object.fromEntries(Object.entries(st.par_source).filter(([k]) => REF.test(k)).map(([k, v]) => [k, { visites: Math.floor(+v?.visites || 0), inscriptions: Math.floor(+v?.inscriptions || 0) }]));
   res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
   res.end(JSON.stringify({ elements: radarAttente, vues: vuesARendre }));
 }
@@ -362,6 +363,7 @@ async function sectionRadar(toutes) {
 <div class="cartes">${carte(tot("accueil"), "visites de l'accueil Radar")}${carte(st.inscrites, "inscrites au gratuit")}${carte(pc(tot("inscriptions"), tot("accueil")), "des visites s'inscrivent")}${carte(st.desinscrites, "désinscrites")}
 ${carte(tot("complet"), "visites de la page Radar complet")}${carte(rs.length, "clics sur Débloquer (paiement ouvert)")}${carte(payees.length, "abonnements payés")}${carte(pc(payees.length, tot("complet")), "des visites de la page s'abonnent")}
 ${carte(actifs, "abonnements actifs chez Stripe")}${carte(ca.toFixed(2).replace(".", ",") + " €", "encaissé Radar TTC")}</div>
+${Object.keys(st.par_source || {}).length ? `<div class="defile"><table><thead><tr><th>Source (?ref=)</th><th class="n">Visites accueil</th><th class="n">Inscriptions</th></tr></thead><tbody>${Object.entries(st.par_source).map(([k, v]) => `<tr><td>${h(k)}</td><td class="n">${v.visites}</td><td class="n">${v.inscriptions}</td></tr>`).join("")}</tbody></table></div><br>` : ""}
 <div class="defile"><table><thead><tr><th>Jour</th><th class="n">Visites accueil</th><th class="n">Inscriptions</th><th class="n">Visites complet</th><th class="n">Clics</th><th class="n">Abonnements</th><th class="n">Désinscriptions</th></tr></thead><tbody>${lignes || '<tr><td colspan="7">Rien encore depuis l\'ouverture (1er décembre).</td></tr>'}</tbody></table></div>`;
 }
 function sectionProspection() {
@@ -486,7 +488,8 @@ http.createServer(async (req, res) => {
     if (chemin === "/vue") {
       const pv = String(new URL(req.url, "http://x").searchParams.get("p") || "");
       if (req.headers.origin === SITE && !estMoi(req)) { const j = jourMadrid(Date.now() / 1000);
-        if (PAGES_RADAR.has(pv)) { (vuesRadar[j] ??= {})[pv] = (vuesRadar[j][pv] || 0) + 1; }
+        if (PAGES_RADAR.has(pv)) { (vuesRadar[j] ??= {})[pv] = (vuesRadar[j][pv] || 0) + 1;
+          const rf = refDe(req); if (rf && pv === "accueil") { const k = "ref:" + rf; vuesRadar[j][k] = (vuesRadar[j][k] || 0) + 1; } }
         else vuesExemple[j] = (vuesExemple[j] || 0) + 1; }
       res.writeHead(204, { "Access-Control-Allow-Origin": SITE, "Cache-Control": "no-store" });
       return res.end();
