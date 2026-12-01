@@ -24,6 +24,9 @@
 //                       l'adresse du numéro complet en cours (Gauthier, 01/12 08h37 : « si la personne achete elle recoit le
 //                       radar correspondant à la periode du moment instantanement »)
 //   RADAR_PAIEMENT    plink_… : le lien de paiement de l'abonnement (seules ses sessions ouvrent l'accès)
+//   GET  /radar/abonner → ouvre le paiement de l'abonnement (Checkout, mode abonnement) avec la case des conditions et la
+//                       renonciation EXPRESSE au droit de rétractation (art. L221-28 13° C. conso. ; Gauthier 01/12 10h16)
+//   RADAR_PRIX        price_… de l'abonnement (9 € par mois)
 //   RADAR_PORTAIL     https://billing.stripe.com/p/login/… : le portail client Stripe (gérer, arrêter son abonnement)
 //   POST /radar/abonnements → le Mac demande l'état de ses abonnements (clé PROSPECTION_CLE) ; exige que STRIPE_CLE
 //                       ait aussi « Subscriptions : lecture ». Sans ce droit : réponse vide, le Mac ne change rien.
@@ -240,15 +243,35 @@ function pageRadar(res, code, titre, corps) {
   res.end(`<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><title>${h(titre)}</title>
 <style>body{margin:0;font:17px/1.55 system-ui,-apple-system,Segoe UI,sans-serif;background:#fbfaff;color:#141a3c}main{max-width:460px;margin:0 auto;padding:56px 20px}h1{font-size:1.7rem;line-height:1.2;margin:0 0 14px}p{margin:0 0 16px}.b{display:inline-block;background:#141a3c;color:#fff;text-decoration:none;font-weight:700;padding:14px 24px;border-radius:999px}.p{color:#666a88;font-size:.9rem}</style></head><body><main>${corps}</main></body></html>`);
 }
+const RADAR_PRIX = /^price_[A-Za-z0-9]{10,}$/.test(E.RADAR_PRIX || "") ? E.RADAR_PRIX : "";
+async function radarAbonner(res, moi = false) {
+  if (!RADAR_PRIX) return rediriger(res, SITE + "/");
+  const s = await stripe("checkout/sessions", {
+    mode: "subscription",
+    "line_items[0][price]": RADAR_PRIX,
+    "line_items[0][quantity]": "1",
+    "automatic_tax[enabled]": "true",
+    "consent_collection[terms_of_service]": "required",
+    "custom_text[terms_of_service_acceptance][message]": "J'accepte les [conditions de vente](" + SITE + "/conditions/#radar). Je demande à accéder tout de suite au Radar complet et je renonce à mon droit de rétractation de 14 jours dès que le numéro en cours m'est donné.",
+    "custom_text[submit][message]": "Juste après le paiement, tu accèdes au numéro en cours ; son lien t'arrive aussi par mail. Les numéros sortent le 3 et le 17 de chaque mois. Tu arrêtes quand tu veux.",
+    "metadata[offre]": "radar",
+    "subscription_data[metadata][offre]": "radar",
+    ...(moi ? { "metadata[interne]": "1" } : {}),
+    success_url: "https://talza-commande.onrender.com/radar/bienvenue?session_id={CHECKOUT_SESSION_ID}",
+    cancel_url: SITE + "/",
+  });
+  return rediriger(res, s.url);
+}
 async function radarBienvenue(req, res) {
   const id = new URL(req.url, "http://x").searchParams.get("session_id") || "";
   const refus = () => pageRadar(res, 404, "Le Radar", `<h1>Ce lien ne donne accès à rien.</h1><p>Si tu viens de t'abonner, attends une minute puis recharge cette page. Le lien de ton numéro t'arrive aussi par mail.</p><p class="p">Un souci ? Réponds simplement au reçu Stripe.</p>`);
-  if (!RADAR_PAIEMENT || !/^cs_(live|test)_[A-Za-z0-9]{10,200}$/.test(id)) return refus();
+  if (!/^cs_(live|test)_[A-Za-z0-9]{10,200}$/.test(id)) return refus();
   let c;
   try { c = await stripe("checkout/sessions/" + id); }
   catch (e) { if (/^Stripe 4\d\d/.test(e.message)) return refus(); throw e; }   // session inconnue = même refus ; Stripe en panne = « un instant »
   const email = String(c.customer_details?.email || "").toLowerCase();
-  if (c.status !== "complete" || c.payment_status !== "paid" || c.payment_link !== RADAR_PAIEMENT || c.mode !== "subscription" || !MAIL.test(email)) return refus();
+  const radar = (RADAR_PAIEMENT && c.payment_link === RADAR_PAIEMENT) || c.metadata?.offre === "radar";   // lien Stripe ou notre page
+  if (c.status !== "complete" || c.payment_status !== "paid" || !radar || c.mode !== "subscription" || !MAIL.test(email)) return refus();
   const theme = "beaute";
   if (!radarAttente.some((x) => x.type === "abonnement" && x.session === c.id) && radarAttente.length < 2000)
     radarAttente.push({ id: crypto.randomUUID(), type: "abonnement", session: c.id, email, theme, abonnement: String(c.subscription || ""), recu: new Date().toISOString() });
@@ -444,6 +467,7 @@ http.createServer(async (req, res) => {
     if (chemin === "/radar/geste" && req.method === "POST") return await radarGeste(req, res);
     if (chemin === "/radar/releve" && req.method === "POST") return await radarReleve(req, res);
     if (chemin === "/radar/bienvenue") return await radarBienvenue(req, res);
+    if (chemin === "/radar/abonner") return await radarAbonner(res, estMoi(req));
     if (chemin === "/radar/abonnements" && req.method === "POST") return await radarAbonnements(req, res);
     if (chemin === "/tableau") {
       if (!E.TABLEAU_MDP) { res.writeHead(404); return res.end(); }
@@ -455,6 +479,7 @@ http.createServer(async (req, res) => {
     // Un refus ne renseigne pas : rien de Stripe ne part vers le navigateur ; le détail reste dans le journal Render.
     console.error(new Date().toISOString(), chemin, err.message);
     if (chemin === "/commander") return rediriger(res, SITE + PAGE_AUDIT + "#indisponible");
+    if (chemin === "/radar/abonner") return rediriger(res, "https://buy.stripe.com/dRm8wQ5wx05QcS64pi1Fe02");   // service en panne : le lien Stripe direct
     if (chemin === "/radar/bienvenue") return pageRadar(res, 503, "Le Radar", "<h1>Un instant.</h1><p>Nous n'arrivons pas à vérifier ton paiement pour le moment. Recharge cette page dans une minute : ton numéro t'arrive aussi par mail.</p>");
     res.writeHead(503, { "Access-Control-Allow-Origin": SITE }); res.end();
   }
