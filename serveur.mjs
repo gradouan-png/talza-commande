@@ -127,9 +127,14 @@ let visitesRef = {};   // { jour: { ref: n } }
 /* Le Radar dans le tableau (Gauthier, 01/12 10h38 : « on peut mettre à jour le tableau talza aussi ? ») : vues de
    l'accueil Radar et de la page Radar complet (/vue?p=accueil|complet, Origin talza.io, sans cookie ni IP), rendues au
    Mac à chaque relevé (il les garde) ; inscrites, désinscrites, abonnées : chiffres poussés par le Mac (aucune adresse). */
-let vuesRadar = {};    // { jour: { accueil: n, complet: n } }
+let vuesRadar = {};    // { jour: { accueil: n, complet: n, lecture: n } }
+/* Lecture du numéro complet (Gauthier, 01/12 14h22 : « je veux savoir si elle regarde ou pas ») : chaque créatrice de l'agence
+   a un lien signé (/lu?i=…&n=…&s=…) qui note le premier clic puis renvoie au numéro. Le service ne garde que l'identifiant
+   et l'heure, rendus au Mac au relevé suivant ; le Mac seul sait qui c'est. */
+let lusRadar = {};     // { "id:numero": iso du premier clic }
+const AUDIT = (E.AUDIT || "https://audit.talza.io").replace(/\/$/, "");
 let radarStats = null; // dernier envoi du Mac
-const PAGES_RADAR = new Set(["accueil", "complet"]);
+const PAGES_RADAR = new Set(["accueil", "complet"]);   // depuis talza.io ; « lecture » vient de la page du numéro (audit.talza.io)
 /* Avis des créatrices (Gauthier, 24/11 12h21) : talza.io/avis/ poste ici. Gardés en mémoire jusqu'à ce que le Mac les
    reprenne (toutes les 2 min, avec les chiffres) ; jamais affichés ni renvoyés au navigateur. Plafond de 200 en
    attente : au-delà, refus (ce n'est plus une créatrice, c'est un robot). */
@@ -219,14 +224,20 @@ async function radarReleve(req, res) {
     const parJ = (o, cles) => Object.fromEntries(Object.entries(o || {}).filter(([j]) => /^\d{4}-\d{2}-\d{2}$/.test(j)).slice(-400)
       .map(([j, v]) => [j, Object.fromEntries(cles.map((k) => [k, n(v?.[k])]))]));
     radarStats = { recu: new Date().toISOString(), inscrites: n(st.inscrites), desinscrites: n(st.desinscrites), abonnees: n(st.abonnees),
-      par_jour: parJ(st.par_jour, ["inscriptions", "desinscriptions", "accueil", "complet"]) };
+      par_jour: parJ(st.par_jour, ["inscriptions", "desinscriptions", "accueil", "complet", "lecture"]) };
   }
   const vuesARendre = vuesRadar; vuesRadar = {};
+  const lusARendre = lusRadar; lusRadar = {};
+  if (st?.agence && typeof st.agence === "object" && radarStats) {
+    const a = st.agence, n = (v) => Number.isFinite(+v) && +v >= 0 ? Math.floor(+v) : 0;
+    radarStats.agence = { total: n(a.total), numero: /^\d{2,3}$/.test(String(a.numero || "")) ? String(a.numero) : "", recus: n(a.recus), lus: n(a.lus),
+      prenoms: Array.isArray(a.prenoms) ? a.prenoms.slice(0, 60).map((x) => String(x).slice(0, 30)) : [] };
+  }
   // les vues rendues sont déjà ajoutées ici, sinon le tableau baisse jusqu'au prochain envoi du Mac
-  if (radarStats) for (const [j, v] of Object.entries(vuesARendre)) { const x = (radarStats.par_jour[j] ??= { inscriptions: 0, desinscriptions: 0, accueil: 0, complet: 0 }); x.accueil += v.accueil || 0; x.complet += v.complet || 0; }
+  if (radarStats) for (const [j, v] of Object.entries(vuesARendre)) { const x = (radarStats.par_jour[j] ??= { inscriptions: 0, desinscriptions: 0, accueil: 0, complet: 0 }); x.accueil += v.accueil || 0; x.complet += v.complet || 0; x.lecture = (x.lecture || 0) + (v.lecture || 0); }
   if (radarStats && st?.par_source && typeof st.par_source === "object") radarStats.par_source = Object.fromEntries(Object.entries(st.par_source).filter(([k]) => REF.test(k)).map(([k, v]) => [k, { visites: Math.floor(+v?.visites || 0), inscriptions: Math.floor(+v?.inscriptions || 0) }]));
   res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-  res.end(JSON.stringify({ elements: radarAttente, vues: vuesARendre }));
+  res.end(JSON.stringify({ elements: radarAttente, vues: vuesARendre, lus: lusARendre }));
 }
 /* ─── Le Radar complet : l'accès juste après le paiement ────────────────────────────────────────────────────────────────
    Stripe renvoie l'abonnée ici avec l'identifiant de sa session de paiement. On vérifie CHEZ STRIPE, avant de montrer
@@ -366,6 +377,9 @@ async function sectionRadar(toutes) {
 <div class="cartes">${carte(tot("accueil"), "visites de l'accueil Radar")}${carte(st.inscrites, "inscrites au gratuit")}${carte(pc(tot("inscriptions"), tot("accueil")), "des visites s'inscrivent")}${carte(st.desinscrites, "désinscrites")}
 ${carte(tot("complet"), "visites de la page Radar complet")}${carte(rs.length, "clics sur Débloquer (paiement ouvert)")}${carte(payees.length, "abonnements payés")}${carte(pc(payees.length, tot("complet")), "des visites de la page s'abonnent")}
 ${carte(actifs, "abonnements actifs chez Stripe")}${carte(ca.toFixed(2).replace(".", ",") + " €", "encaissé Radar TTC")}</div>
+${(() => { const ag = st.agence; const lect = Object.values(pj).reduce((x, v) => x + (v.lecture || 0), 0) + Object.values(vuesRadar).reduce((x, v) => x + (v.lecture || 0), 0);
+  return (ag && ag.total ? `<p><b>Créatrices de l'agence (complet offert) :</b> ${ag.total}. N° ${h(ag.numero)} : reçu par ${ag.recus}, ouvert par <b>${ag.lus}</b>${ag.prenoms.length ? " (" + ag.prenoms.map(h).join(", ") + ")" : ""}. Compté au clic sur le lien du mail, à partir du n° 01.</p>` : "")
+    + `<p class="s">Ouvertures de la page du numéro complet (toutes lectrices) : ${lect}.</p>`; })()}
 ${Object.keys(st.par_source || {}).length ? `<div class="defile"><table><thead><tr><th>Source (?ref=)</th><th class="n">Visites accueil</th><th class="n">Inscriptions</th></tr></thead><tbody>${Object.entries(st.par_source).map(([k, v]) => `<tr><td>${h(k)}</td><td class="n">${v.visites}</td><td class="n">${v.inscriptions}</td></tr>`).join("")}</tbody></table></div><br>` : ""}
 <div class="defile"><table><thead><tr><th>Jour</th><th class="n">Visites accueil</th><th class="n">Inscriptions</th><th class="n">Visites complet</th><th class="n">Clics</th><th class="n">Abonnements</th><th class="n">Désinscriptions</th></tr></thead><tbody>${lignes || '<tr><td colspan="7">Rien encore depuis l\'ouverture (1er décembre).</td></tr>'}</tbody></table></div>`;
 }
@@ -487,6 +501,20 @@ http.createServer(async (req, res) => {
       const e = await etat();
       res.writeHead(200, { "Content-Type": "application/json", "Access-Control-Allow-Origin": SITE, "Cache-Control": "no-store" });
       return res.end(JSON.stringify(e));
+    }
+    if (chemin === "/vue" && req.headers.origin === AUDIT) {   // la page du numéro complet : un compte par jour, sans rien d'autre
+      const pv = String(new URL(req.url, "http://x").searchParams.get("p") || "");
+      if (pv === "lecture" && !estMoi(req)) { const j = jourMadrid(Date.now() / 1000); (vuesRadar[j] ??= {}).lecture = (vuesRadar[j].lecture || 0) + 1; }
+      res.writeHead(204, { "Access-Control-Allow-Origin": AUDIT, "Cache-Control": "no-store" });
+      return res.end();
+    }
+    if (chemin === "/lu") {   // lien du mail d'une créatrice de l'agence : noter, puis ouvrir le numéro. Signature fausse → l'accueil, sans dire pourquoi.
+      const q = new URL(req.url, "http://x").searchParams;
+      const i = String(q.get("i") || ""), n = String(q.get("n") || ""), t = String(q.get("t") || "beaute");
+      const ok = /^[a-f0-9]{32}$/.test(i) && /^\d{2,3}$/.test(n) && signatureOk(i, q.get("s") || "");
+      const cible = ok && RADAR_THEMES.has(t) ? radarEnCours[t] || "" : "";
+      if (ok && Object.keys(lusRadar).length < 5000) lusRadar[i + ":" + n] ??= new Date().toISOString();
+      return rediriger(res, cible && ADRESSE_COMPLET.test(cible) ? cible : SITE + "/");
     }
     if (chemin === "/vue") {
       const pv = String(new URL(req.url, "http://x").searchParams.get("p") || "");
