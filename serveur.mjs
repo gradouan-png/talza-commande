@@ -294,7 +294,7 @@ async function radarBienvenue(req, res) {
     radarAttente.push({ id: crypto.randomUUID(), type: "abonnement", session: c.id, email, theme, abonnement: String(c.subscription || ""), recu: new Date().toISOString() });
   const url = radarEnCours[theme];
   return pageRadar(res, 200, "Bienvenue dans le Radar", `<h1>C'est bon, bienvenue dans le Radar Beauté complet.</h1>`
-    + (url ? `<p>Ton numéro est prêt : la quinzaine en cours, en entier, avec les vidéos dans la page.</p><p><a class="b" href="${h(url)}" rel="noreferrer">Lire mon Radar</a></p><p class="p">Le même lien t'arrive par mail dans quelques minutes, à ${h(email)}. Les prochains numéros sortent le 3 et le 17 de chaque mois.</p>`
+    + (url ? `<p>Ton numéro est prêt : la quinzaine en cours, en entier.</p><p><a class="b" href="${h(url)}" rel="noreferrer">Lire mon Radar</a></p><p class="p">Le même lien t'arrive par mail dans quelques minutes, à ${h(email)}. Les prochains numéros sortent le 3 et le 17 de chaque mois.</p>`
            : `<p>Ton numéro t'arrive par mail dans quelques minutes, à ${h(email)}. Les prochains sortent le 3 et le 17 de chaque mois.</p>`)
     + (RADAR_PORTAIL ? `<p class="p">Gérer ou arrêter ton abonnement, quand tu veux : <a href="${h(RADAR_PORTAIL)}" rel="noreferrer">ton espace abonnement</a>.</p>`
                      : `<p class="p">Pour arrêter ton abonnement, réponds simplement à un de nos mails.</p>`));
