@@ -183,7 +183,10 @@ async function radarInscription(req, res) {
   if (req.headers.origin !== SITE) return fin(res, 403, entete);
   const d = await corpsJson(req, 2000);
   if (!d) return fin(res, 400, entete);
-  if (d.site) return fin(res, 204, entete);
+  // parrainage (02/12) : le site reçoit le code du lien personnel, tiré de l'adresse par HMAC (même calcul que le Mac,
+  // inscriptions.mjs codeParrain). Même réponse que l'adresse soit nouvelle ou non ; le champ piège reçoit un code au hasard.
+  const rendre = (code) => { res.writeHead(200, { ...entete, "Content-Type": "application/json" }); res.end(JSON.stringify(RADAR_CLE.length >= 32 ? { parrain: code } : {})); };
+  if (d.site) return rendre(crypto.randomBytes(5).toString("hex"));
   const email = txt(d.email, 254).toLowerCase(), theme = String(d.theme || "");
   if (!MAIL.test(email) || email.includes("..") || !RADAR_THEMES.has(theme)) return fin(res, 400, entete);
   const m = Math.floor(Date.now() / 60000);
@@ -191,7 +194,7 @@ async function radarInscription(req, res) {
   if (++radarMinute.n > 30 || radarAttente.length >= 500) return fin(res, 503, entete);
   if (!radarAttente.some((x) => x.type === "inscription" && x.email === email && x.theme === theme))
     radarAttente.push({ id: crypto.randomUUID(), type: "inscription", email, theme, recu: new Date().toISOString(), ...(REF.test(String(d.ref || "")) ? { ref: String(d.ref) } : {}) });
-  return fin(res, 204, entete);
+  return rendre(crypto.createHmac("sha256", RADAR_CLE).update("parrain:" + email).digest("hex").slice(0, 10));
 }
 function signatureOk(i, s) {
   if (RADAR_CLE.length < 32) return false;
