@@ -27,6 +27,7 @@
 //   GET  /radar/abonner → ouvre le paiement de l'abonnement (Checkout, mode abonnement) avec la case des conditions et la
 //                       renonciation EXPRESSE au droit de rétractation (art. L221-28 13° C. conso. ; Gauthier 01/12 10h16)
 //   RADAR_PRIX        price_… de l'abonnement (9 € par mois)
+//   RADAR_PRIX_MARRAINE price_… à 4,90 € par mois (facultatif) : pour /radar/abonner?m=<lien signé>, 3 amies parrainées
 //   RADAR_PORTAIL     https://billing.stripe.com/p/login/… : le portail client Stripe (gérer, arrêter son abonnement)
 //   POST /radar/abonnements → le Mac demande l'état de ses abonnements (clé PROSPECTION_CLE) ; exige que STRIPE_CLE
 //                       ait aussi « Subscriptions : lecture ». Sans ce droit : réponse vide, le Mac ne change rien.
@@ -276,11 +277,22 @@ function pageRadar(res, code, titre, corps) {
 <style>body{margin:0;font:17px/1.55 system-ui,-apple-system,Segoe UI,sans-serif;background:#fbfaff;color:#141a3c}main{max-width:460px;margin:0 auto;padding:56px 20px}h1{font-size:1.7rem;line-height:1.2;margin:0 0 14px}p{margin:0 0 16px}.b{display:inline-block;background:#141a3c;color:#fff;text-decoration:none;font-weight:700;padding:14px 24px;border-radius:999px}.p{color:#666a88;font-size:.9rem}</style></head><body><main>${corps}</main></body></html>`);
 }
 const RADAR_PRIX = /^price_[A-Za-z0-9]{10,}$/.test(E.RADAR_PRIX || "") ? E.RADAR_PRIX : "";
-async function radarAbonner(res, moi = false) {
+/* Prix marraine (Gauthier, 02/12 18h40 : « 4,9€ », à vie) : 3 amies inscrites donnent droit à l'abonnement à 4,90 € par mois.
+   Le lien est un POUVOIR (une remise) : /radar/abonner?m=<identifiant>.<HMAC "marraine:"+identifiant>, émis par le Mac
+   seulement quand la récompense est acquise, comparé à temps constant. Le premier mois est offert (essai de 30 jours). Lien faux ou prix absent : le prix normal, sans rien dire. */
+const RADAR_PRIX_MARRAINE = /^price_[A-Za-z0-9]{10,}$/.test(E.RADAR_PRIX_MARRAINE || "") ? E.RADAR_PRIX_MARRAINE : "";
+function marraineOk(m) {
+  const [i, sig] = String(m || "").split(".");
+  if (RADAR_CLE.length < 32 || !/^[a-f0-9]{32}$/.test(i || "") || !sig) return false;
+  const attendu = Buffer.from(crypto.createHmac("sha256", RADAR_CLE).update("marraine:" + i).digest("base64url")), recu = Buffer.from(sig);
+  return recu.length === attendu.length && crypto.timingSafeEqual(recu, attendu);
+}
+async function radarAbonner(res, moi = false, m = "") {
   if (!RADAR_PRIX) return rediriger(res, SITE + "/");
+  const marraine = RADAR_PRIX_MARRAINE && marraineOk(m);
   const s = await stripe("checkout/sessions", {
     mode: "subscription",
-    "line_items[0][price]": RADAR_PRIX,
+    "line_items[0][price]": marraine ? RADAR_PRIX_MARRAINE : RADAR_PRIX,
     "line_items[0][quantity]": "1",
     "automatic_tax[enabled]": "true",
     "consent_collection[terms_of_service]": "required",
@@ -288,6 +300,9 @@ async function radarAbonner(res, moi = false) {
     "custom_text[submit][message]": "Juste après le paiement, tu accèdes au numéro en cours ; son lien t'arrive aussi par mail. Les numéros sortent le 3 et le 17 de chaque mois. Tu arrêtes quand tu veux.",
     "metadata[offre]": "radar",
     "subscription_data[metadata][offre]": "radar",
+    // marraine : la carte est demandée tout de suite, le premier mois est offert (Gauthier, 02/12 18h50-18h51), puis 4,90 € par mois
+    ...(marraine ? { "metadata[marraine]": "1", "subscription_data[metadata][marraine]": "1", "subscription_data[trial_period_days]": "30",
+      "custom_text[submit][message]": "Ton premier mois est offert : rien n'est prélevé aujourd'hui. Dans 30 jours, puis chaque mois, 4,90 € sont prélevés, sauf si tu arrêtes avant. Tu accèdes tout de suite au numéro en cours ; les suivants sortent le 3 et le 17. Tu arrêtes quand tu veux." } : {}),
     ...(moi ? { "metadata[interne]": "1" } : {}),
     success_url: "https://talza-commande.onrender.com/radar/bienvenue?session_id={CHECKOUT_SESSION_ID}",
     cancel_url: SITE + "/",
@@ -303,7 +318,9 @@ async function radarBienvenue(req, res) {
   catch (e) { if (/^Stripe 4\d\d/.test(e.message)) return refus(); throw e; }   // session inconnue = même refus ; Stripe en panne = « un instant »
   const email = String(c.customer_details?.email || "").toLowerCase();
   const radar = (RADAR_PAIEMENT && c.payment_link === RADAR_PAIEMENT) || c.metadata?.offre === "radar";   // lien Stripe ou notre page
-  if (c.status !== "complete" || c.payment_status !== "paid" || !radar || c.mode !== "subscription" || !MAIL.test(email)) return refus();
+  // payé, ou mois offert d'une marraine (carte enregistrée, rien à payer aujourd'hui : Stripe dit « no_payment_required »)
+  const regle = c.payment_status === "paid" || (c.payment_status === "no_payment_required" && c.metadata?.marraine === "1");
+  if (c.status !== "complete" || !regle || !radar || c.mode !== "subscription" || !MAIL.test(email)) return refus();
   const theme = "beaute";
   if (!radarAttente.some((x) => x.type === "abonnement" && x.session === c.id) && radarAttente.length < 2000)
     radarAttente.push({ id: crypto.randomUUID(), type: "abonnement", session: c.id, email, theme, abonnement: String(c.subscription || ""), recu: new Date().toISOString() });
@@ -548,7 +565,7 @@ http.createServer(async (req, res) => {
     if (chemin === "/radar/geste" && req.method === "POST") return await radarGeste(req, res);
     if (chemin === "/radar/releve" && req.method === "POST") return await radarReleve(req, res);
     if (chemin === "/radar/bienvenue") return await radarBienvenue(req, res);
-    if (chemin === "/radar/abonner") return await radarAbonner(res, estMoi(req));
+    if (chemin === "/radar/abonner") return await radarAbonner(res, estMoi(req), new URL(req.url, "http://x").searchParams.get("m") || "");
     if (chemin === "/radar/abonnements" && req.method === "POST") return await radarAbonnements(req, res);
     if (chemin === "/tableau") {
       if (!E.TABLEAU_MDP) { res.writeHead(404); return res.end(); }
